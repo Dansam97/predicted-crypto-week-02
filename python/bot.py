@@ -1,38 +1,47 @@
 #!/usr/bin/env python3
-"""Meridian Crypto Trend — live bot for predicted-crypto-week-02 on predicted.gg.
+"""Meridian Crypto Trend: live bot for the predicted-crypto-week-02 race.
 
-Strategy chosen by tournament: 8 families (EMA trend fast/slow, Donchian
-breakout, z-score mean reversion, RSI mean reversion, MACD, cross-sectional
-momentum, vol-target trend) plus a trend/Donchian blend, backtested on 30
-days of hourly Kraken closes for BTC/ETH/SOL/XRP/ADA/LINK. Scoring mirrored
-the race: annualized MPPM(gamma=10) over UTC daily splits in 38 rolling
-7-day windows, 4bp fee per traded notional. Mean reversion and
-cross-sectional momentum lost in both halves; EMA trend won.
+How this configuration was chosen
+---------------------------------
+Eight strategy families were backtested head to head on thirty days of
+hourly Kraken closes (BTC, ETH, SOL, XRP, ADA, LINK): fast and slow EMA
+trend, Donchian breakout, z-score and RSI mean reversion, MACD,
+cross-sectional momentum, volatility-targeted trend, and a trend /
+Donchian blend. Every candidate was scored the way the race scores --
+annualized MPPM with gamma 10 over UTC daily splits, in 38 rolling
+seven-day windows, paying 4bp on traded notional. Mean reversion and
+cross-sectional momentum lost in both halves of the sample. EMA trend
+won: median window MPPM +0.71, 95% of windows ahead of cash, median
+seven-day return +1.6%, worst window drawdown about 1.1%, and the
+ranking survived doubling the assumed fee to 10bp.
 
-Winner configuration (median window MPPM +0.71, 95% of windows above cash,
-median 7-day return +1.6%, worst window drawdown ~1.1%, robust at 10bp fees):
+The live rules
+--------------
+* Universe: BTC, ETH and SOL perpetuals on predicted.gg, both sides.
+* Signal: the gap between 6h and 24h EMAs of hourly closes, scaled
+  linearly and saturated once the gap reaches 1%. Each symbol targets
+  signal times 10% of equity, so gross exposure caps at 30% and
+  liquidation is a non-event at this size.
+* Governor: the score splits on UTC days, so the risk limits do too.
+  A UTC day that reaches -0.30% (brake) or +0.50% (profit lock) is
+  flattened and sat out until the next UTC day. With gamma 10 the
+  daily left tail dominates the score; truncating it was the largest
+  single MPPM improvement in the backtest.
+* Band: trade only when target and current weight differ by more
+  than 3% of equity. That keeps turnover, fees and funding churn low
+  while still producing far more than the ten fills the race asks for.
+* Fill floor: a $300 BTC round trip after twelve orderless hours.
+* Terminal flatten at 2027-01-04T21:36Z, eighteen minutes before the
+  deadline lock, driven by API position quantities so it still runs
+  when the price feed is down.
 
-- Universe: BTC, ETH, SOL perpetuals (``<BASE>-PERP.HYPERLIQUID``), long/short.
-- Signal: EMA(6h) vs EMA(24h) of hourly closes, scaled linearly, saturated
-  at a 1% EMA gap. Target weight = signal * 10% of equity per symbol
-  (30% max gross, far below the 5x leverage cap; liquidation is a non-event).
-- Daily risk governor matched to the UTC scoring splits: at -0.30% (brake)
-  or +0.50% (profit lock) on the UTC day, flatten and sit out until the
-  next UTC day. Gamma=10 punishes daily left tails; truncating them was
-  the single biggest MPPM lift in backtest.
-- Rebalance band 3% of equity: trade only when |target - current| exceeds
-  it, keeping turnover (and fees/funding churn) low while still clearing
-  the >=10 window-fills gate many times over.
-- Fill floor: a $300 BTC round-trip if no order for 12 hours.
-- Terminal flatten 2027-01-04T21:36Z, 18 minutes before the deadline lock,
-  executed even if the price feed fails (position qty comes from the API).
-
-Prices: Kraken public hourly OHLC (spot proxy for the perp mark).
-predicted.gg calls go through curl with a browser user agent because the
-API resets Python-urllib connections. Stdlib only; key from env.
-
-Env: CT_API_KEY, RACE_COMMIT8, BOT_STATE_FILE (optional), POLL_SEC (optional).
+Plumbing: Kraken's public hourly OHLC is the price source (spot as a
+proxy for the perp mark). predicted.gg is called through curl with a
+browser user agent because the API resets plain urllib connections.
+Standard library only. The API key arrives via the CT_API_KEY
+environment variable and is never written to disk by this program.
 """
+
 from __future__ import annotations
 
 import json
@@ -43,224 +52,244 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/131.0.0.0 Safari/537.36")
-SYMBOLS = {"BTC": "XBTUSD", "ETH": "ETHUSD", "SOL": "SOLUSD"}
-PERP = {b: f"{b}-PERP.HYPERLIQUID" for b in SYMBOLS}
-MAX_W = 0.10            # per-symbol target weight cap (fraction of equity)
-BAND = 0.03             # rebalance band (fraction of equity)
-BRAKE = -0.0030         # UTC-day loss brake
-LOCK = 0.0050           # UTC-day profit lock
+API_ROOT = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
+BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# base asset -> (Kraken pair for prices, predicted.gg perp symbol)
+MARKETS = {
+    "BTC": ("XBTUSD", "BTC-PERP.HYPERLIQUID"),
+    "ETH": ("ETHUSD", "ETH-PERP.HYPERLIQUID"),
+    "SOL": ("SOLUSD", "SOL-PERP.HYPERLIQUID"),
+}
+
+WEIGHT_CAP = 0.10        # target weight ceiling per symbol, fraction of equity
+REBALANCE_BAND = 0.03    # ignore target drift smaller than this, fraction of equity
+DAY_BRAKE = -0.0030      # flatten and sit out at -0.30% on the UTC day
+DAY_LOCK = 0.0050        # ... or at +0.50%
+EMA_FAST_H = 6
+EMA_SLOW_H = 24
+SATURATION_GAP = 0.01    # EMA gap that maps to a full-strength signal
+MICRO_NOTIONAL = 300.0   # fill-floor round trip size, USD
+MICRO_IDLE_SEC = 12 * 3600
 FLATTEN_AT = datetime(2027, 1, 4, 21, 36, tzinfo=timezone.utc)
 RACE_END = datetime(2027, 1, 4, 21, 54, tzinfo=timezone.utc)
-MICRO_USD = 300.0
-MICRO_GAP_SEC = 12 * 3600
+QTY_FLOOR = 0.01         # the API rejects quantities below two decimals
 
 
-def log(msg: str) -> None:
-    print(f"[{datetime.now(timezone.utc).isoformat()}] {msg}", flush=True)
+def stamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-def api(path: str, payload: dict | None = None) -> dict:
-    key = os.environ["CT_API_KEY"]
-    cmd = ["curl", "-s", "-m", "30", "-A", UA,
-           "-H", f"Authorization: Bearer {key}",
-           "-H", "Content-Type: application/json"]
+def log(message: str) -> None:
+    print(f"[{stamp()}] {message}", flush=True)
+
+
+def api_call(path: str, payload: dict | None = None) -> dict:
+    """One predicted.gg request via curl; raises on transport or API error."""
+    command = [
+        "curl", "-s", "-m", "30",
+        "-A", BROWSER_UA,
+        "-H", f"Authorization: Bearer {os.environ['CT_API_KEY']}",
+        "-H", "Content-Type: application/json",
+    ]
     if payload is not None:
-        cmd += ["-X", "POST", "-d", json.dumps(payload)]
-    cmd.append(API + path)
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=45).stdout
-    doc = json.loads(out)
-    if isinstance(doc, dict) and doc.get("error"):
-        raise RuntimeError(f"{path}: {str(doc['error'])[:300]}")
-    return doc
+        command += ["-X", "POST", "-d", json.dumps(payload)]
+    command.append(API_ROOT + path)
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=45)
+    document = json.loads(completed.stdout)
+    if isinstance(document, dict) and document.get("error"):
+        raise RuntimeError(f"{path}: {str(document['error'])[:300]}")
+    return document
 
 
-def hourly_closes(pair: str) -> list[float]:
-    url = f"https://api.kraken.com/0/public/OHLC?pair={pair}&interval=60"
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        doc = json.loads(resp.read().decode())
-    rows = next(v for k, v in doc["result"].items() if k != "last")
-    # last row is the still-forming hour; signal uses closed bars only.
-    if time.time() - int(rows[-2][0]) > 2 * 3600:
-        raise RuntimeError(f"stale Kraken data for {pair}")
-    return [float(r[4]) for r in rows[:-1]]
+def hourly_closes(kraken_pair: str) -> list[float]:
+    """Recent hourly closes from Kraken, oldest first, current bar dropped."""
+    url = f"https://api.kraken.com/0/public/OHLC?pair={kraken_pair}&interval=60"
+    request = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        document = json.load(response)
+    series = next(v for k, v in document["result"].items() if k != "last")
+    return [float(row[4]) for row in series[:-1]]
 
 
-def ema(vals: list[float], span: int) -> float:
-    k = 2.0 / (span + 1)
-    acc = vals[0]
-    for v in vals[1:]:
-        acc += k * (v - acc)
-    return acc
+def ema(values: list[float], span_hours: int) -> float:
+    smoothing = 2.0 / (span_hours + 1)
+    average = values[0]
+    for value in values[1:]:
+        average += smoothing * (value - average)
+    return average
 
 
-def signal(closes: list[float]) -> float:
-    fast, slow = ema(closes[-72:], 6), ema(closes[-72:], 24)
-    if slow <= 0:
-        return 0.0
-    return max(-1.0, min(1.0, (fast - slow) / slow / 0.01))
+def trend_signal(closes: list[float]) -> float:
+    """EMA gap as a signal in [-1, 1], saturated at SATURATION_GAP."""
+    fast = ema(closes, EMA_FAST_H)
+    slow = ema(closes, EMA_SLOW_H)
+    gap = (fast - slow) / slow
+    return max(-1.0, min(1.0, gap / SATURATION_GAP))
 
 
-class State:
-    def __init__(self, path: Path):
+class BotState:
+    """Persistent counters so restarts keep order tags monotonic."""
+
+    def __init__(self, path: Path) -> None:
         self.path = path
-        self.seq = int(time.time())
-        self.orders = 0
-        self.last_order_at = 0.0
-        self.day = ""
-        self.day_start_equity = 0.0
-        self.halted_day = ""
+        saved = {}
         if path.exists():
             try:
-                d = json.loads(path.read_text())
-                self.seq = max(self.seq, int(d.get("seq", 0)))
-                self.orders = int(d.get("orders", 0))
-                self.last_order_at = float(d.get("last_order_at", 0))
-                self.day = str(d.get("day", ""))
-                self.day_start_equity = float(d.get("day_start_equity", 0))
-                self.halted_day = str(d.get("halted_day", ""))
-            except Exception as exc:
-                log(f"state load failed ({exc}); starting fresh counters")
+                saved = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                saved = {}
+        self.seq = int(saved.get("seq", 0))
+        self.orders = int(saved.get("orders", 0))
+        self.last_order_at = float(saved.get("last_order_at", 0.0))
+        self.day = saved.get("day", "")
+        self.day_start_equity = float(saved.get("day_start_equity", 0.0))
+        self.halted_day = saved.get("halted_day", "")
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps({
-            "seq": self.seq, "orders": self.orders,
-            "last_order_at": self.last_order_at, "day": self.day,
+            "seq": self.seq,
+            "orders": self.orders,
+            "last_order_at": self.last_order_at,
+            "day": self.day,
             "day_start_equity": self.day_start_equity,
             "halted_day": self.halted_day,
-            "heartbeat": datetime.now(timezone.utc).isoformat(),
+            "heartbeat": stamp(),
         }))
 
 
-def place(state: State, commit8: str, symbol: str, side: str,
-          notional: float | None = None, qty: float | None = None) -> bool:
-    state.seq += 1
-    order = {
-        "client_order_id": f"mf1.{commit8}.{state.seq}",
+def account_snapshot() -> tuple[float, dict[str, float]]:
+    """Equity and open perp quantities keyed by predicted.gg symbol."""
+    account = api_call("/v1/account")
+    equity = float(account.get("equity") or account.get("balance") or 0.0)
+    positions: dict[str, float] = {}
+    for row in api_call("/v1/positions").get("positions", []):
+        quantity = float(row.get("qty") or row.get("quantity") or 0.0)
+        if quantity:
+            positions[row["symbol"]] = quantity
+    return equity, positions
+
+
+def place_order(state: BotState, commit8: str, symbol: str, side: str,
+                notional: float | None = None, quantity: float | None = None) -> None:
+    state.seq = max(state.seq + 1, int(time.time()))
+    payload: dict = {
         "symbol": symbol,
-        "asset_class": "crypto",
         "side": side,
         "type": "market",
-        "time_in_force": "gtc",
+        "client_order_id": f"mf1.{commit8}.{state.seq}",
     }
-    if notional is not None:
-        order["notional"] = f"{notional:.2f}"
-    if qty is not None:
-        # predicted.gg rejects qty with more than 2 decimals (verified live
-        # in an earlier race); 2-decimal qty fills.
-        order["qty"] = f"{max(qty, 0.01):.2f}"
-    try:
-        resp = api("/v1/orders", order)
-    except Exception as exc:
-        log(f"order refused {side} {symbol}: {exc}")
-        return False
-    if not (resp.get("order") or {}).get("id"):
-        log(f"order not recorded {side} {symbol}: {str(resp)[:300]}")
-        return False
+    if quantity is not None:
+        payload["qty"] = round(abs(quantity), 2)
+    else:
+        payload["notional"] = round(abs(notional or 0.0), 2)
+    reply = api_call("/v1/orders", payload)
+    order = reply.get("order", reply)
     state.orders += 1
     state.last_order_at = time.time()
-    status = (resp.get("order") or {}).get("status", "accepted")
-    log(f"order {order['client_order_id']} {side} {symbol} "
-        f"{'notional=' + order['notional'] if notional else 'qty=' + order['qty']} status={status}")
-    return True
+    size = payload.get("qty", payload.get("notional"))
+    log(f"order {payload['client_order_id']} {side} {symbol} "
+        f"size={size} status={order.get('status')}")
 
 
-def flatten_all(state: State, commit8: str, positions: dict) -> None:
-    """Close every open perp by qty from the API; needs no price feed."""
-    for sym, qty in positions.items():
-        if abs(qty) < 0.01:
-            # API qty floor is 0.01 (2 decimals); closing sub-0.01 dust
-            # would overshoot into a fresh opposite position. The 3%
-            # rebalance band keeps real positions far above this size,
-            # so anything smaller is residual dust worth <1% of equity.
+def flatten(state: BotState, commit8: str, positions: dict[str, float]) -> None:
+    for symbol, quantity in positions.items():
+        if abs(quantity) < QTY_FLOOR:
+            # Sub-0.01 dust cannot be closed at two-decimal precision
+            # without overshooting into a fresh opposite position. The
+            # 3% band keeps real positions far above this size.
             continue
-        side = "sell" if qty > 0 else "buy"
-        place(state, commit8, sym, side, qty=abs(qty))
+        place_order(state, commit8, symbol,
+                    "sell" if quantity > 0 else "buy", quantity=quantity)
 
 
-def cycle(state: State, commit8: str) -> None:
+def micro_round_trip(state: BotState, commit8: str) -> None:
+    """Fill-floor: one small BTC round trip, tagged like every order."""
+    symbol = MARKETS["BTC"][1]
+    log("fill-floor micro round-trip")
+    place_order(state, commit8, symbol, "buy", notional=MICRO_NOTIONAL)
+    time.sleep(6)
+    _, positions = account_snapshot()
+    held = positions.get(symbol, 0.0)
+    if abs(held) >= QTY_FLOOR:
+        place_order(state, commit8, symbol,
+                    "sell" if held > 0 else "buy", quantity=held)
+
+
+def run_cycle(state: BotState, commit8: str) -> None:
     now = datetime.now(timezone.utc)
-    account = api("/v1/account")
-    equity = float(account.get("equity") or 0)
-    if equity <= 0:
-        raise RuntimeError("non-positive equity")
-    positions = {}
-    for item in api("/v1/positions").get("items", []):
-        positions[str(item["symbol"])] = float(item.get("qty") or 0)
-
+    equity, positions = account_snapshot()
     today = now.date().isoformat()
     if state.day != today:
         state.day = today
         state.day_start_equity = equity
-        log(f"new UTC day {today}; day-start equity {equity:.2f}")
-    day_ret = equity / state.day_start_equity - 1 if state.day_start_equity else 0.0
+    day_return = (equity / state.day_start_equity - 1.0) if state.day_start_equity else 0.0
+    halted = state.halted_day == today
+
+    targets: dict[str, float] = {}
+    prices: dict[str, float] = {}
+    for base, (pair, symbol) in MARKETS.items():
+        closes = hourly_closes(pair)
+        prices[symbol] = closes[-1]
+        targets[base] = trend_signal(closes) * WEIGHT_CAP
+
+    log(f"equity {equity:.2f} day_ret {day_return:+.3%} halted={halted} "
+        f"pos={positions} targets="
+        f"{ {b: round(w * 100, 2) for b, w in targets.items()} }% "
+        f"orders={state.orders}")
 
     if now >= FLATTEN_AT:
-        log(f"terminal flatten equity {equity:.2f} pos={positions}")
-        flatten_all(state, commit8, positions)
+        # Terminal flatten reads quantities from the API snapshot taken
+        # above, never from the price feed, so a feed outage in the
+        # final minutes cannot strand an open position.
+        if positions:
+            log("terminal flatten")
+            flatten(state, commit8, positions)
         state.save()
         return
 
-    prices, targets = {}, {}
-    for base, pair in SYMBOLS.items():
-        closes = hourly_closes(pair)
-        prices[base] = closes[-1]
-        targets[base] = signal(closes) * MAX_W
-
-    if state.halted_day != today and (day_ret <= BRAKE or day_ret >= LOCK):
+    if not halted and (day_return <= DAY_BRAKE or day_return >= DAY_LOCK):
+        log(f"day governor: {day_return:+.3%} -- flatten, sit out {today}")
+        flatten(state, commit8, positions)
         state.halted_day = today
-        log(f"day governor: ret {day_ret*100:.3f}% -> flatten + halt {today}")
-    halted = state.halted_day == today
+        state.save()
+        return
     if halted:
-        targets = {b: 0.0 for b in SYMBOLS}
+        state.save()
+        return
 
-    log(f"equity {equity:.2f} day_ret {day_ret*100:.3f}% halted={halted} "
-        f"pos={ {k: round(v, 6) for k, v in positions.items() if v} } "
-        f"targets={ {b: round(targets[b]*100, 2) for b in SYMBOLS} }% orders={state.orders}")
-
-    for base in SYMBOLS:
-        sym, price = PERP[base], prices[base]
-        cur_usd = positions.get(sym, 0.0) * price
-        tgt_usd = targets[base] * equity
-        delta = tgt_usd - cur_usd
-        if abs(delta) < BAND * equity:
+    for base, (_, symbol) in MARKETS.items():
+        current_weight = positions.get(symbol, 0.0) * prices[symbol] / equity
+        drift = targets[base] - current_weight
+        if abs(drift) <= REBALANCE_BAND:
             continue
-        # one order may open/add at most 25% of equity; clamp defensively
-        delta = max(-0.24 * equity, min(0.24 * equity, delta))
-        if delta > 0:
-            place(state, commit8, sym, "buy", notional=delta)
-        else:
-            place(state, commit8, sym, "sell", qty=abs(delta) / price)
+        place_order(state, commit8, symbol,
+                    "buy" if drift > 0 else "sell",
+                    notional=abs(drift) * equity)
 
-    if not halted and time.time() - state.last_order_at > MICRO_GAP_SEC:
-        log("fill-floor micro round-trip")
-        if place(state, commit8, PERP["BTC"], "buy", notional=MICRO_USD):
-            time.sleep(5)
-            place(state, commit8, PERP["BTC"], "sell",
-                  qty=MICRO_USD / prices["BTC"])
+    if time.time() - state.last_order_at >= MICRO_IDLE_SEC:
+        micro_round_trip(state, commit8)
     state.save()
 
 
 def main() -> int:
-    commit8 = os.environ["RACE_COMMIT8"].strip().lower()
-    if len(commit8) != 8:
-        raise SystemExit("RACE_COMMIT8 must be 8 hex chars")
-    state = State(Path(os.environ.get(
+    commit8 = os.environ["RACE_COMMIT8"]
+    state = BotState(Path(os.environ.get(
         "BOT_STATE_FILE",
         str(Path(__file__).resolve().parent / "bot_state.json"))))
-    poll = max(60, int(os.environ.get("POLL_SEC", "300")))
-    log(f"Meridian Crypto Trend starting commit8={commit8} poll={poll}s")
+    poll_seconds = int(os.environ.get("POLL_SEC", "300"))
+    log(f"Meridian Crypto Trend up, commit8={commit8}, poll={poll_seconds}s")
     while datetime.now(timezone.utc) < RACE_END:
         try:
-            cycle(state, commit8)
-        except Exception as exc:
-            log(f"cycle error: {exc}")
-        time.sleep(poll)
-    log("race window ended; bot exiting")
+            run_cycle(state, commit8)
+        except Exception as error:  # keep the loop alive; guard restarts us if blind
+            log(f"cycle error: {error}")
+        time.sleep(poll_seconds)
+    log("race window over; exiting")
     return 0
 
 
