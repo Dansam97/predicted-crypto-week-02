@@ -99,7 +99,10 @@ def api_call(path: str, payload: dict | None = None) -> dict:
         command += ["-X", "POST", "-d", json.dumps(payload)]
     command.append(API_ROOT + path)
     completed = subprocess.run(command, capture_output=True, text=True, timeout=45)
-    document = json.loads(completed.stdout)
+    try:
+        document = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"{path}: non-JSON reply ({len(completed.stdout)} bytes)")
     if isinstance(document, dict) and document.get("error"):
         raise RuntimeError(f"{path}: {str(document['error'])[:300]}")
     return document
@@ -167,7 +170,10 @@ def account_snapshot() -> tuple[float, dict[str, float]]:
     account = api_call("/v1/account")
     equity = float(account.get("equity") or account.get("balance") or 0.0)
     positions: dict[str, float] = {}
-    for row in api_call("/v1/positions").get("positions", []):
+    # The API wraps list replies in "items" (verified live 29 Dec: the
+    # earlier "positions" key read as empty forever, blinding the
+    # governor, the band check and the terminal flatten).
+    for row in api_call("/v1/positions").get("items", []):
         quantity = float(row.get("qty") or row.get("quantity") or 0.0)
         if quantity:
             positions[row["symbol"]] = quantity
@@ -177,34 +183,53 @@ def account_snapshot() -> tuple[float, dict[str, float]]:
 def place_order(state: BotState, commit8: str, symbol: str, side: str,
                 notional: float | None = None, quantity: float | None = None) -> None:
     state.seq = max(state.seq + 1, int(time.time()))
+    # asset_class and time_in_force are required fields, and sizes must
+    # travel as strings: the numeric, field-missing shape used before
+    # 29 Dec was rejected silently (reply carried no order at all) while
+    # this function still counted the order as sent.
     payload: dict = {
         "symbol": symbol,
+        "asset_class": "crypto",
         "side": side,
         "type": "market",
+        "time_in_force": "gtc",
         "client_order_id": f"mf1.{commit8}.{state.seq}",
     }
     if quantity is not None:
-        payload["qty"] = round(abs(quantity), 2)
+        payload["qty"] = f"{abs(quantity):.2f}"
     else:
-        payload["notional"] = round(abs(notional or 0.0), 2)
+        payload["notional"] = f"{abs(notional or 0.0):.2f}"
     reply = api_call("/v1/orders", payload)
-    order = reply.get("order", reply)
+    order = reply.get("order", reply) if isinstance(reply, dict) else {}
+    if not (order.get("id") or order.get("status")
+            or order.get("client_order_id")):
+        raise RuntimeError(
+            f"order {payload['client_order_id']} {side} {symbol} not "
+            f"recorded by API; reply keys={sorted(reply) if isinstance(reply, dict) else type(reply).__name__}")
     state.orders += 1
     state.last_order_at = time.time()
     size = payload.get("qty", payload.get("notional"))
     log(f"order {payload['client_order_id']} {side} {symbol} "
-        f"size={size} status={order.get('status')}")
+        f"size={size} status={order.get('status')} "
+        f"filled_qty={order.get('filled_qty')}")
 
 
-def flatten(state: BotState, commit8: str, positions: dict[str, float]) -> None:
+def flatten(state: BotState, commit8: str, positions: dict[str, float],
+            prices: dict[str, float] | None = None) -> None:
     for symbol, quantity in positions.items():
+        side = "sell" if quantity > 0 else "buy"
         if abs(quantity) < QTY_FLOOR:
-            # Sub-0.01 dust cannot be closed at two-decimal precision
-            # without overshooting into a fresh opposite position. The
-            # 3% band keeps real positions far above this size.
+            # Sub-0.01 dust (e.g. the -0.00384 BTC left when a 0.01-qty
+            # micro sell overshot a 0.00616 fill) cannot be closed by
+            # quantity without overshooting again, but a notional order
+            # sized at the position's market value closes it cleanly.
+            price = (prices or {}).get(symbol, 0.0)
+            value = abs(quantity) * price
+            if value >= 50.0:
+                log(f"dust reconcile {symbol} qty={quantity} value=${value:.2f}")
+                place_order(state, commit8, symbol, side, notional=value)
             continue
-        place_order(state, commit8, symbol,
-                    "sell" if quantity > 0 else "buy", quantity=quantity)
+        place_order(state, commit8, symbol, side, quantity=quantity)
 
 
 def micro_round_trip(state: BotState, commit8: str) -> None:
@@ -213,11 +238,9 @@ def micro_round_trip(state: BotState, commit8: str) -> None:
     log("fill-floor micro round-trip")
     place_order(state, commit8, symbol, "buy", notional=MICRO_NOTIONAL)
     time.sleep(6)
-    _, positions = account_snapshot()
-    held = positions.get(symbol, 0.0)
-    if abs(held) >= QTY_FLOOR:
-        place_order(state, commit8, symbol,
-                    "sell" if held > 0 else "buy", quantity=held)
+    # Sell the same notional back: closing by quantity rounds to two
+    # decimals and overshoots a sub-0.01 BTC fill into a fresh short.
+    place_order(state, commit8, symbol, "sell", notional=MICRO_NOTIONAL)
 
 
 def run_cycle(state: BotState, commit8: str) -> None:
@@ -248,19 +271,25 @@ def run_cycle(state: BotState, commit8: str) -> None:
         # final minutes cannot strand an open position.
         if positions:
             log("terminal flatten")
-            flatten(state, commit8, positions)
+            flatten(state, commit8, positions, prices)
         state.save()
         return
 
     if not halted and (day_return <= DAY_BRAKE or day_return >= DAY_LOCK):
         log(f"day governor: {day_return:+.3%} -- flatten, sit out {today}")
-        flatten(state, commit8, positions)
+        flatten(state, commit8, positions, prices)
         state.halted_day = today
         state.save()
         return
     if halted:
         state.save()
         return
+
+    # Reconcile sub-0.01 dust first so a leftover overshoot cannot sit
+    # inside the rebalance band forever, invisible to the strategy.
+    dust = {s: q for s, q in positions.items() if abs(q) < QTY_FLOOR}
+    if dust:
+        flatten(state, commit8, dust, prices)
 
     for base, (_, symbol) in MARKETS.items():
         current_weight = positions.get(symbol, 0.0) * prices[symbol] / equity
